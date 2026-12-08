@@ -1,15 +1,18 @@
 """Aplicación FastAPI principal."""
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import Depends, FastAPI
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import inspect, text
 
 from src.api.admin_routes import admin_router
 from src.api.deps import verify_admin_access, verify_optional_api_key
 from src.api.routes import router
 from src.database import init_db, get_engine
+from src.version import VERSION
 
 
 @asynccontextmanager
@@ -39,7 +42,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="FIDE Scraper API",
     description="API para consultar datos de jugadores de la Federación Internacional de Ajedrez",
-    version="1.0.0",
+    version=VERSION,
     lifespan=lifespan,
 )
 
@@ -82,3 +85,27 @@ def health_ready():
             engine.dispose()
 
     return {"status": "ok"}
+
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+@app.middleware("http")
+async def admin_security_headers(request, call_next):
+    response = await call_next(request)
+    if request.url.path == "/admin-ui" or request.url.path.startswith(("/admin-ui/", "/admin/")):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+    if request.url.path == "/admin-ui" or request.url.path.startswith("/admin-ui/"):
+        response.headers["Content-Security-Policy"] = "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+@app.get("/admin-ui", include_in_schema=False)
+def admin_ui():
+    return FileResponse(_STATIC_DIR / "index.html", media_type="text/html")
+
+
+app.mount("/admin-ui/assets", StaticFiles(directory=_STATIC_DIR), name="admin-ui-assets")

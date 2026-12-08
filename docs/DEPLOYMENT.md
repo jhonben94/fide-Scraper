@@ -246,3 +246,42 @@ uvicorn src.api.main:app --host 0.0.0.0 --port 8000
 Ver [HISTORY-BACKFILL.md](HISTORY-BACKFILL.md) para publicar amd64/arm64 con buildx,
 retomar backfills y aplicar V54 antes de reprocesar PAR desde 2021. El directorio `EXPORT_PATH`
 debe ser persistente para reutilizar la caché entre contenedores.
+
+## Panel de administración
+
+Abrí `https://tu-scraper/admin-ui` e ingresá la misma `FIDE_SCRAPER_API_KEY` que usan
+los endpoints administrativos. La página estática es pública y no incluye datos; valida la clave con
+`GET /admin/ping` antes de guardarla únicamente en `sessionStorage`. **Salir** elimina la clave y los
+datos mostrados. Sin una clave configurada el backend responde 401 y el panel no permite ingresar.
+La allowlist se aplica a cada consulta y acción. No se agregaron cookies ni CORS.
+
+Las cuatro secciones son:
+
+- **Estado**: versión 1.2.0, proceso activo y últimas 20 ejecuciones. Durante un backfill se muestran
+  meses confirmados, omitidos, con error y en curso, consultando el job cada 3 segundos. El polling
+  se detiene al terminar, cerrar sesión o salir de la página. Los jobs siguen siendo solo en memoria.
+- **Cobertura**: jugadores del país por mes, partidas no nulas por modalidad, último checkpoint del
+  filtro exacto del país y ZIP presentes. Resalta meses vacíos, sin checkpoint, caídas de jugadores
+  superiores al 10 % y modalidades con menos del 50 % de filas con partidas. El indicador de fechas
+  fuera del día 1 revisa toda la tabla. La federación corresponde al catálogo actual `fide.players`.
+- **Acciones**: backfill desde un mes o para un mes específico, sincronización diaria, catálogo actual
+  y reset de checkpoints. Cada acción pide confirmar su resumen. El reset primero hace una vista
+  previa sin cambios y luego exige escribir `RESET <PAÍS> <YYYY-MM>`. Los checkpoints diarios y los
+  datos del historial se conservan. Las acciones se bloquean mientras haya un job activo (409).
+- **Caché**: archivos por mes con tamaños y fecha de descarga. Borrar un mes requiere confirmar en
+  el panel y conserva datos y checkpoints; también se rechaza mientras haya un job activo.
+
+Los formularios usan los contratos existentes (`countries`, `since`/`period` en `YYYY-MM-01`), con
+las opciones adicionales `workers` (1–3, default 1) y `no_cache` (default false). La cobertura y el
+reset usan `since` en `YYYY-MM`. El botón de reintento conserva los parámetros del job anterior y
+fuerza `skip_completed: true`. La caché muestra presencia en disco; el importador verifica tamaño,
+estructura ZIP y CRC antes de reutilizarla.
+
+El HTML, CSS y JS se sirven desde `src/api/static/`, sin CDN ni dependencias nuevas. La página y sus
+assets tienen CSP `default-src 'self'`, `X-Frame-Options: DENY` y `Cache-Control: no-store`; las respuestas
+administrativas también usan `no-store`. La clave viaja exclusivamente en `X-API-Key` y se compara con
+`hmac.compare_digest`. Si hay un proxy, configurá `FIDE_SCRAPER_TRUST_FORWARDED_FOR` de acuerdo con
+la instalación para que la allowlist y el registro de IP identifiquen al cliente correcto.
+
+No necesita un servicio de frontend adicional. La imagen copia `VERSION` y los archivos estáticos;
+al desplegarla el panel queda disponible en el mismo origen que la API.

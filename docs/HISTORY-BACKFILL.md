@@ -144,3 +144,31 @@ o una ejecución manual. Para el registro Docker Hub usado por producción, publ
 ```bash
 docker buildx build --platform linux/amd64,linux/arm64 -t jhonybenitez/squareone-fide-scraper:$(cat VERSION) --push .
 ```
+
+## Panel de administración
+
+En `/admin-ui` podés comprobar y ejecutar el reproceso sin usar SQL ni terminal. Ingresá con
+`FIDE_SCRAPER_API_KEY`; se valida contra `/admin/ping` y se conserva solo en `sessionStorage` hasta
+cerrar la sesión del navegador o pulsar **Salir**. Todos los datos y acciones requieren API key y
+respetan la allowlist del servicio.
+
+1. En **Cobertura**, elegí país y mes inicial. Revisá filas, partidas por modalidad, checkpoints y
+   fechas fuera del día 1. Los conteos usan la federación del catálogo actual; los checkpoints se
+   buscan por el filtro exacto del país (por ejemplo, `PAR`, sin afiliados). Las caídas de jugadores
+   y la cobertura de partidas son señales para revisar, no pruebas automáticas de un error.
+2. El **paso 4 del reproceso de producción** puede hacerse desde **Acciones → Reset de checkpoints**:
+   elegí `PAR`, `2021-01` y, si corresponde, el filtro con afiliados. Consultá la cantidad sin modificar
+   nada y escribí `RESET PAR 2021-01` para confirmar. Se excluyen siempre los checkpoints de
+   `daily_change_sync`; las filas del historial no se borran. Hacerlo una sola vez antes del reproceso.
+3. En **Acciones → Backfill histórico**, elegí desde `2021-01`, país y el mismo filtro de afiliados.
+   Dejá **Omitir meses completados** marcado para poder retomar. Se permite elegir 1–3 workers y
+   descargar sin caché. Los parámetros se resumen antes de confirmar.
+4. **Estado** sigue el proceso cada 3 segundos sin recargar y muestra sus resultados: meses importados,
+   fallidos, no publicados y omitidos. Para continuar un job con errores, usá **Reintentar meses
+   pendientes**: reutiliza sus parámetros, incluido `since`, con `skip_completed: true`.
+5. **Caché** muestra ZIP, tamaños y fechas por mes. Se puede borrar un mes previa confirmación, sin
+   alterar el historial. Durante un job activo se deshabilitan las acciones y el backend protege las
+   operaciones con 409. Los jobs no sobreviven a reinicios; los checkpoints y la caché sí.
+
+Ver [Panel de administración en DEPLOYMENT.md](DEPLOYMENT.md#panel-de-administración) para detalles
+de acceso, seguridad y despliegue. El panel no ejecuta acciones del backend Quarkus.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
 import logging
+import hmac
 from typing import List, Optional, Union
 
 from fastapi import Header, HTTPException, Request, status
@@ -22,7 +23,7 @@ async def verify_optional_api_key(x_api_key: Optional[str] = Header(None, alias=
     expected = get_settings().fide_scraper_api_key
     if expected is None or (isinstance(expected, str) and expected.strip() == ""):
         return
-    if x_api_key != expected.strip():
+    if not hmac.compare_digest((x_api_key or "").encode("utf-8"), expected.strip().encode("utf-8")):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="API key inválida o ausente (header X-API-Key)",
@@ -75,7 +76,7 @@ async def verify_admin_access(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="FIDE_SCRAPER_API_KEY no configurada para endpoints administrativos",
         )
-    if x_api_key != expected.strip():
+    if not hmac.compare_digest((x_api_key or "").encode("utf-8"), expected.strip().encode("utf-8")):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="API key inválida o ausente (header X-API-Key)",

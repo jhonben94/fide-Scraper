@@ -522,24 +522,6 @@ def test_zip_cache_reused_and_truncation_redownloaded(tmp_path, http_server):
     assert not cache.exists()
 
 
-@pytest.fixture
-def history_pg(monkeypatch):
-    """Integración opt-in, exclusivamente contra la BD efímera history_test."""
-    import os
-    from sqlalchemy import text
-    from sqlalchemy.engine import make_url
-    from src.database import get_engine, init_db
-    url = os.environ.get("TEST_HISTORY_DATABASE_URL")
-    if not url:
-        pytest.skip("Definir TEST_HISTORY_DATABASE_URL para integración PostgreSQL")
-    assert make_url(url).database == "history_test", "Usar solo la base efímera history_test"
-    engine = get_engine(url)
-    with engine.begin() as conn:
-        conn.execute(text("DROP SCHEMA IF EXISTS fide CASCADE"))
-    init_db(engine)
-    monkeypatch.setattr("src.importer_history.get_engine", lambda: engine)
-    yield engine
-    engine.dispose()
 
 
 def test_period_sql_failure_rolls_back_only_that_month_and_resumes(history_pg, mock_downloader, monkeypatch):

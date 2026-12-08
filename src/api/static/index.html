@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>FIDE Scraper · Administración</title>
+  <link rel="stylesheet" href="/admin-ui/assets/admin.css">
+  <script src="/admin-ui/assets/admin.js" defer></script>
+</head>
+<body>
+  <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+  <main id="login-screen" class="login-screen">
+    <section class="login-card" aria-labelledby="login-title">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">♞</span><span>FIDE <strong>Scraper</strong></span></div>
+      <p class="eyebrow">ADMINISTRACIÓN</p>
+      <h1 id="login-title">El historial,<br>bajo control.</h1>
+      <p class="muted">Verificá la cobertura mensual y gestioná las importaciones desde un solo lugar.</p>
+      <form id="login-form">
+        <label for="api-key">API key</label>
+        <input id="api-key" type="password" autocomplete="off" spellcheck="false" required placeholder="Ingresá tu clave de acceso">
+        <button class="primary full" id="login-button" type="submit">Ingresar al panel <span aria-hidden="true">→</span></button>
+        <p id="login-error" class="error-text" role="alert"></p>
+      </form>
+      <p class="login-footnote">La clave se conserva solo durante esta sesión del navegador. El acceso respeta la allowlist del servicio.</p>
+    </section>
+  </main>
+
+  <div id="dashboard" class="shell" hidden>
+    <aside class="sidebar">
+      <a class="brand" href="#estado"><span class="brand-mark" aria-hidden="true">♞</span><span>FIDE <strong>Scraper</strong></span></a>
+      <p class="nav-label">ADMINISTRACIÓN</p>
+      <nav aria-label="Secciones">
+        <a href="#estado" data-section="estado"><span aria-hidden="true">◉</span> Estado</a>
+        <a href="#cobertura" data-section="cobertura"><span aria-hidden="true">▦</span> Cobertura</a>
+        <a href="#acciones" data-section="acciones"><span aria-hidden="true">↗</span> Acciones</a>
+        <a href="#cache" data-section="cache"><span aria-hidden="true">▤</span> Caché</a>
+      </nav>
+      <div class="sidebar-foot"><span class="connection"><span class="dot"></span> Sesión autenticada</span><span id="app-version" class="muted"></span><button id="logout" class="text-button" type="button">Salir de la sesión ↗</button></div>
+    </aside>
+    <main class="workspace">
+      <header class="topbar"><span>Operaciones <span class="separator">/</span> <span id="breadcrumb">Estado</span></span><span class="badge neutral">FIDE · Historial mensual</span></header>
+      <div class="page-content">
+        <section id="section-estado" class="page-section" aria-labelledby="title-estado">
+          <div class="page-heading"><div><p class="eyebrow">CENTRO DE CONTROL</p><h1 id="title-estado">Estado del servicio</h1><p class="muted">Importaciones, actividad y resultados en un vistazo.</p></div><button class="secondary refresh" id="refresh-status" type="button">↻ Actualizar</button></div>
+          <div class="metrics" id="status-metrics"></div>
+          <article class="panel active-panel"><div class="panel-heading"><h2>Proceso activo</h2><span id="active-badge" class="badge neutral"></span></div><div id="active-job"></div></article>
+          <div class="section-heading"><h2>Últimos procesos</h2><span class="muted">Hasta 20 ejecuciones · memoria del servicio</span></div>
+          <div id="jobs-list" class="jobs-list"></div>
+        </section>
+
+        <section id="section-cobertura" class="page-section" aria-labelledby="title-cobertura" hidden>
+          <div class="page-heading"><div><p class="eyebrow">CALIDAD DE DATOS</p><h1 id="title-cobertura">Cobertura del historial</h1><p class="muted">Detectá meses pendientes y datos que necesitan una revisión.</p></div></div>
+          <form id="coverage-form" class="panel filter-bar"><div><label for="coverage-country">Federación</label><input id="coverage-country" value="PAR" minlength="3" maxlength="3" pattern="[A-Za-z]{3}" required></div><div><label for="coverage-since">Desde</label><input id="coverage-since" type="month" value="2021-01" required></div><button class="primary" type="submit">Consultar cobertura</button></form>
+          <p id="coverage-context" class="muted small"></p>
+          <div id="coverage-warning" class="alert danger" role="alert" hidden></div>
+          <div class="metrics" id="coverage-metrics"></div>
+          <div class="panel table-panel"><div class="panel-heading"><h2>Detalle por mes</h2><span class="muted small">Partidas: filas con dato / jugadores</span></div><p class="mobile-hint">Deslizá la tabla para ver todas las columnas →</p><div class="table-scroll" tabindex="0" role="region" aria-label="Cobertura por mes"><table><thead><tr><th>Período</th><th>Jugadores</th><th>Estándar</th><th>Rápidas</th><th>Blitz</th><th>Checkpoint</th><th>Caché</th><th>Revisión</th></tr></thead><tbody id="coverage-rows"></tbody></table></div><p id="coverage-empty" class="empty">Consultá un período para ver su cobertura.</p></div>
+          <p class="muted small">Alertas: caída de jugadores &gt;10 % frente al mes anterior o menos del 50 % con partidas en alguna modalidad. Un dato ausente también puede corresponder a una modalidad no publicada.</p>
+        </section>
+
+        <section id="section-acciones" class="page-section" aria-labelledby="title-acciones" hidden>
+          <div class="page-heading"><div><p class="eyebrow">OPERACIONES</p><h1 id="title-acciones">Acciones de importación</h1><p class="muted">Revisá los parámetros y confirmá cada proceso antes de iniciarlo.</p></div></div>
+          <p id="actions-busy" class="alert info" hidden>Hay un proceso activo. Las acciones estarán disponibles al terminar.</p>
+          <div class="action-grid">
+            <article class="panel action-card wide"><div class="card-index">01 <span>HISTORIAL</span></div><h2>Backfill histórico</h2><p class="muted">Importá listas oficiales por mes. Cada período guarda su propio checkpoint para poder retomar.</p>
+              <form id="history-form"><div class="form-grid"><div><label for="history-mode">Períodos</label><select id="history-mode"><option value="since">Desde un mes hasta hoy</option><option value="period">Un mes específico</option></select></div><div><label for="history-month" id="history-month-label">Desde</label><input id="history-month" type="month" value="2021-01" required></div><div><label for="history-country">Federación</label><input id="history-country" value="PAR" minlength="3" maxlength="3" pattern="[A-Za-z]{3}" required></div><div><label for="history-workers">Meses en paralelo</label><select id="history-workers"><option value="1">1 · recomendado</option><option value="2">2</option><option value="3">3</option></select></div></div><div class="check-options"><label><input id="history-skip" type="checkbox" checked> Omitir meses completados</label><label><input id="history-clubs" type="checkbox"> Incluir afiliados a clubes</label><label><input id="history-no-cache" type="checkbox"> Descargar sin usar caché</label></div><div class="form-footer"><span class="muted small">Los meses con error se pueden reintentar desde Estado.</span><button class="primary job-action" type="submit">Preparar backfill →</button></div></form>
+            </article>
+            <article class="panel action-card"><div class="card-index">02 <span>HISTORIAL VIGENTE</span></div><h2>Sincronización diaria</h2><p class="muted">Actualizá ratings y partidas del mes actual cuando haya cambios.</p><form id="daily-form"><label for="daily-country">Federación</label><input id="daily-country" value="PAR" minlength="3" maxlength="3" pattern="[A-Za-z]{3}" required><label class="check-line"><input id="daily-clubs" type="checkbox"> Incluir afiliados a clubes</label><button class="secondary job-action" type="submit">Preparar sincronización →</button></form></article>
+            <article class="panel action-card"><div class="card-index">03 <span>CATÁLOGO DE JUGADORES</span></div><h2>Importar lista actual</h2><p class="muted">Actualizá los jugadores de la federación con la lista combinada vigente.</p><form id="catalog-form"><label for="catalog-country">Federación</label><input id="catalog-country" value="PAR" minlength="3" maxlength="3" pattern="[A-Za-z]{3}" required><label class="check-line"><input id="catalog-clubs" type="checkbox"> Incluir afiliados a clubes</label><button class="secondary job-action" type="submit">Preparar importación →</button></form></article>
+            <article class="panel action-card wide reset-card"><div class="card-index">04 <span>REPROCESO</span></div><h2>Reset de checkpoints</h2><p class="muted">Permití reprocesar meses ya marcados como completos. Primero consultá cuántos checkpoints se borrarían. Las filas del historial se conservan.</p><form id="reset-form"><div class="form-grid"><div><label for="reset-country">Federación</label><input id="reset-country" value="PAR" minlength="3" maxlength="3" pattern="[A-Za-z]{3}" required></div><div><label for="reset-since">Desde</label><input id="reset-since" type="month" value="2021-01" required></div></div><label class="check-line"><input id="reset-clubs" type="checkbox"> Usar el filtro con afiliados a clubes</label><button class="secondary job-action" type="submit">Consultar antes de borrar →</button></form></article>
+          </div>
+        </section>
+
+        <section id="section-cache" class="page-section" aria-labelledby="title-cache" hidden>
+          <div class="page-heading"><div><p class="eyebrow">ARCHIVOS LOCALES</p><h1 id="title-cache">Caché de descargas</h1><p class="muted">Reutilizá los ZIP de FIDE para acelerar los próximos intentos.</p></div><button class="secondary refresh" id="refresh-cache" type="button">↻ Actualizar</button></div>
+          <div class="metrics" id="cache-metrics"></div><div class="panel"><div class="panel-heading"><h2>Meses disponibles</h2><span class="muted small">ZIP guardados en disco</span></div><div id="cache-list"></div></div><p class="muted small">Borrar un mes libera sus descargas. Sus datos y checkpoints se conservan; el próximo reproceso volverá a descargar los ZIP necesarios.</p>
+        </section>
+      </div>
+      <footer class="page-footer"><span>FIDE Scraper · Administración</span><span>Los jobs se conservan hasta reiniciar el servicio.</span></footer>
+    </main>
+  </div>
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title"><form method="dialog"><p class="eyebrow">REVISAR OPERACIÓN</p><h2 id="confirm-title"></h2><p id="confirm-summary" class="confirmation-summary"></p><div id="confirm-phrase-field" hidden><label for="confirm-phrase" id="confirm-phrase-label"></label><input id="confirm-phrase" autocomplete="off" spellcheck="false"></div><div class="dialog-actions"><button class="secondary" value="cancel">Cancelar</button><button class="primary" id="confirm-accept" value="accept">Confirmar</button></div></form></dialog>
+</body>
+</html>

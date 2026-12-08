@@ -273,6 +273,7 @@ def run_import_history(
     no_cache: bool = False,
     cache_max_age_days: int | None = None,
     workers: int = 1,
+    progress_callback: Callable[[dict], None] | None = None,
 ) -> dict:
     """
     Importa historial de ratings.
@@ -369,10 +370,18 @@ def run_import_history(
     working = [p for p in periods_planned if p not in done]
     filters = {"country_codes": codes, "fide_ids": fid,
                "affiliated_fideids": affiliated_fideids if include_club else None}
+    def report(event: str, **values):
+        if progress_callback is not None:
+            try:
+                progress_callback({"event": event, **values})
+            except Exception:
+                logger.exception("No se pudo actualizar el progreso del importador")
+
+    report("planned", total=len(periods_planned), skipped=len(periods_skipped))
     gate = Lock()
     next_start = 0.0
 
-    def import_period(period: date) -> dict:
+    def process_period(period: date) -> dict:
         nonlocal next_start
         with gate:
             delay = max(0, next_start - time.monotonic())
@@ -380,6 +389,7 @@ def run_import_history(
                 time.sleep(delay)
             next_start = time.monotonic() + settings.fide_history_period_pause_sec
         period_str = period.isoformat()
+        report("started", period=period_str)
         period_parsed = period_upserted = 0
         cache_dir = Path(settings.export_path) / "cache" / period_str
         legacy = not use_current_files and is_legacy_period(period_str)
@@ -445,6 +455,11 @@ def run_import_history(
             # limita también el comienzo de nuevas solicitudes al archivo.
             with gate:
                 next_start = max(next_start, time.monotonic() + settings.fide_history_period_pause_sec)
+
+    def import_period(period: date) -> dict:
+        result = process_period(period)
+        report("finished", period=period.isoformat(), failed="error" in result)
+        return result
 
     try:
         if workers == 1:

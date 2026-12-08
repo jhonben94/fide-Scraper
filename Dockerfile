@@ -23,6 +23,7 @@ ENV PATH="/app/deps/bin:$PATH"
 # Copiar código
 COPY src/ /app/src/
 COPY scripts/ /app/scripts/
+COPY VERSION /app/VERSION
 
 # Directorios para datos
 RUN mkdir -p /data/exports && chown -R appuser:appuser /data

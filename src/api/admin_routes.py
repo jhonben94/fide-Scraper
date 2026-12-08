@@ -2,15 +2,26 @@
 
 from __future__ import annotations
 
+import copy
 import logging
+import re
+import shutil
 import threading
 import uuid
 from datetime import date, datetime, timezone
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session
+
+from src.database import get_db_session, get_engine
+from src.models import HistoryImportCheckpoint
+from src.version import VERSION
+from src.services.admin_history import cache_root, checkpoint_query, history_coverage, list_cache, parse_month
+from src.api.deps import _resolve_client_ip
 from src.importer import run_import
 from src.importer_history import run_daily_change_sync, run_import_history
 from src.importer_modal_flags import run_import_modality_flags
@@ -90,6 +101,8 @@ class ImportModalityFlagsRequest(BaseModel):
 class ImportHistoryRequest(BaseModel):
     """Parámetros para importación histórica."""
 
+    workers: int = Field(default=1, ge=1, le=3)
+    no_cache: bool = False
     months: int = Field(default=24, ge=1, le=120, description="Meses hacia atrás (modo rolling_months)")
     period_scope: Literal["rolling_months", "current_year"] = Field(
         default="rolling_months",
@@ -248,6 +261,7 @@ def _job_view(job: dict[str, Any]) -> dict[str, Any]:
         "request": job.get("request"),
         "result": job.get("result"),
         "error": job.get("error"),
+        "progress": copy.deepcopy(job.get("progress")),
     }
 
 
@@ -285,6 +299,20 @@ def _run_job(job_id: str) -> None:
         job = _jobs[job_id]
         job["status"] = "running"
         job["started_at"] = _utc_now_iso()
+
+    def progress(event: dict) -> None:
+        with _jobs_lock:
+            current = job.setdefault("progress", {"total": 0, "processed": 0, "completed": 0,
+                                                  "failed": 0, "skipped": 0, "active_periods": []})
+            if event["event"] == "planned":
+                current.update(total=event["total"], skipped=event["skipped"])
+            elif event["event"] == "started":
+                current["active_periods"].append(event["period"])
+            elif event["event"] == "finished":
+                if event["period"] in current["active_periods"]:
+                    current["active_periods"].remove(event["period"])
+                current["processed"] += 1
+                current["failed" if event["failed"] else "completed"] += 1
 
     try:
         if job["type"] == "import":
@@ -329,6 +357,9 @@ def _run_job(job_id: str) -> None:
                 explicit_period=req.get("period"),
                 use_current_files=bool(req.get("use_current_files", False)),
                 since=date.fromisoformat(req["since"]) if req.get("since") else None,
+                workers=req.get("workers", 1),
+                no_cache=req.get("no_cache", False),
+                progress_callback=progress,
             )
         elif job["type"] == "import-modality-flags":
             req = job["request"]
@@ -396,6 +427,9 @@ def trigger_import_history(payload: ImportHistoryRequest, background_tasks: Back
         job_type="import-history",
         payload={
             "months": payload.months,
+            "since": payload.since,
+            "workers": payload.workers,
+            "no_cache": payload.no_cache,
             "period_scope": payload.period_scope,
             "period": payload.period,
             "use_current_files": payload.use_current_files,
@@ -445,3 +479,110 @@ def get_job_status(job_id: str):
         if job is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job no encontrado")
         return _job_view(job)
+
+
+@admin_router.get("/ping")
+def admin_ping():
+    return {"ok": True, "version": VERSION}
+
+
+@admin_router.get("/jobs")
+def list_jobs(limit: int = Query(default=20, ge=1, le=100)):
+    with _jobs_lock:
+        jobs = sorted(_jobs.values(), key=lambda j: j["created_at"], reverse=True)[:limit]
+        return {"jobs": [_job_view(j) for j in jobs], "active_job_id": _active_job_id}
+
+
+def admin_session():
+    engine = get_engine()
+    try:
+        with get_db_session(engine=engine) as session:
+            yield session
+    finally:
+        engine.dispose()
+
+
+def _country(value: str) -> str:
+    country = value.strip().upper()
+    if not re.fullmatch(r"[A-Z]{3}", country):
+        raise ValueError("El país debe ser un código FIDE de tres letras")
+    return country
+
+
+@admin_router.get("/history/coverage")
+def get_history_coverage(country: str = "PAR", since: str = "2021-01", session: Session = Depends(admin_session)):
+    try:
+        code, month = _country(country), parse_month(since)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return history_coverage(session, code, month)
+
+
+class CheckpointResetRequest(BaseModel):
+    country: str
+    since: str
+    include_club_affiliates: bool = False
+    dry_run: bool = True
+    confirm: str | None = None
+
+    @field_validator("country")
+    @classmethod
+    def validate_country(cls, value):
+        return _country(value)
+
+    @field_validator("since")
+    @classmethod
+    def validate_since(cls, value):
+        parse_month(value)
+        return value
+
+
+def _require_no_active_job():
+    current = _jobs.get(_active_job_id)
+    if current and current["status"] in {"queued", "running"}:
+        raise HTTPException(409, "Hay un job activo. Esperá a que termine antes de continuar.")
+
+
+@admin_router.post("/history/checkpoints/reset")
+def reset_checkpoints(payload: CheckpointResetRequest, request: Request, session: Session = Depends(admin_session)):
+    with _jobs_lock:
+        _require_no_active_job()
+        confirmation = f"RESET {payload.country} {payload.since}"
+        if not payload.dry_run and payload.confirm != confirmation:
+            raise HTTPException(400, "La frase de confirmación no coincide")
+        conditions = checkpoint_query(payload.country, parse_month(payload.since), payload.include_club_affiliates)
+        count = session.scalar(select(func.count()).select_from(HistoryImportCheckpoint).where(*conditions))
+        if not payload.dry_run:
+            count = session.execute(delete(HistoryImportCheckpoint).where(*conditions)).rowcount
+            # Mantener el bloqueo hasta confirmar el borrado para no iniciar un import a mitad del reset.
+            session.commit()
+            logger.info("Reset de checkpoints: ip=%s country=%s since=%s include_club_affiliates=%s deleted=%d",
+                        _resolve_client_ip(request), payload.country, payload.since, payload.include_club_affiliates, count)
+    return {"dry_run": payload.dry_run, "count": count, "country": payload.country, "since": payload.since,
+            "include_club_affiliates": payload.include_club_affiliates, "confirmation": confirmation}
+
+
+@admin_router.get("/cache")
+def get_cache():
+    months = list_cache()
+    return {"months": months, "size_bytes": sum(m["size_bytes"] for m in months)}
+
+
+@admin_router.delete("/cache/{period}")
+def delete_cached_month(period: str, request: Request):
+    try:
+        parsed = date.fromisoformat(period)
+        if parsed.day != 1 or parsed.isoformat() != period:
+            raise ValueError()
+    except ValueError:
+        raise HTTPException(422, "El período debe tener formato YYYY-MM-01") from None
+    directory = cache_root() / period
+    with _jobs_lock:
+        _require_no_active_job()
+        if directory.is_symlink():
+            raise HTTPException(400, "No se permiten enlaces simbólicos en la caché")
+        if not directory.is_dir():
+            raise HTTPException(404, "Mes sin caché")
+        shutil.rmtree(directory)
+        logger.info("Caché eliminada: ip=%s period=%s", _resolve_client_ip(request), period)
+    return {"period": period, "deleted": True}
