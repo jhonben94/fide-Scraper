@@ -72,7 +72,7 @@ def checkpoint_query(country: str, since: date, include_club_affiliates: bool = 
     )
 
 
-def history_coverage(session: Session, country: str, since: date) -> dict:
+def history_coverage(session: Session, country: str, since: date, include_club_affiliates: bool = False) -> dict:
     current = date.today().replace(day=1)
     next_month = date(current.year + 1, 1, 1) if current.month == 12 else date(current.year, current.month + 1, 1)
     # COUNT DISTINCT evita contar dos veces al jugador si aún hay observaciones diarias antiguas.
@@ -87,7 +87,7 @@ def history_coverage(session: Session, country: str, since: date) -> dict:
         GROUP BY date_trunc('month', h.period)::date
     """), {"country": country, "since": since, "until": next_month}).mappings()
     by_month = {r["period"]: dict(r) for r in stats}
-    checkpoints = session.query(HistoryImportCheckpoint).filter(*checkpoint_query(country, since)).order_by(
+    checkpoints = session.query(HistoryImportCheckpoint).filter(*checkpoint_query(country, since, include_club_affiliates)).order_by(
         HistoryImportCheckpoint.finished_at.desc(), HistoryImportCheckpoint.id.desc()
     ).all()
     by_checkpoint = {}
@@ -105,7 +105,9 @@ def history_coverage(session: Session, country: str, since: date) -> dict:
         rows.append({**row, "period": iso, "checkpoint": by_checkpoint.get(month), "cache": cached.get(iso, [])})
         month = date(month.year + 1, 1, 1) if month.month == 12 else date(month.year, month.month + 1, 1)
     not_day_one = session.scalar(text("SELECT count(*) FROM fide.player_rating_history WHERE EXTRACT(DAY FROM period) <> 1"))
-    return {"country": country, "since": since.strftime("%Y-%m"), "months": rows, "totals": {
+    return {"country": country, "since": since.strftime("%Y-%m"),
+            "include_club_affiliates": include_club_affiliates,
+            "checkpoint_filter": checkpoint_filter(country, include_club_affiliates), "months": rows, "totals": {
         "months_without_rows": sum(r["players"] == 0 for r in rows),
         "months_without_checkpoint": sum(r["checkpoint"] is None for r in rows),
         "rows_not_day_one": not_day_one,

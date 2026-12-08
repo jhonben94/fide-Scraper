@@ -154,7 +154,8 @@ respetan la allowlist del servicio.
 
 1. En **Cobertura**, elegí país y mes inicial. Revisá filas, partidas por modalidad, checkpoints y
    fechas fuera del día 1. Los conteos usan la federación del catálogo actual; los checkpoints se
-   buscan por el filtro exacto del país (por ejemplo, `PAR`, sin afiliados). Las caídas de jugadores
+   buscan por el filtro exacto: `PAR` o, marcando "Checkpoints con afiliados a clubes", `PAR|club_affiliates`
+   (el que usa producción). Las caídas de jugadores
    y la cobertura de partidas son señales para revisar, no pruebas automáticas de un error.
 2. El **paso 4 del reproceso de producción** puede hacerse desde **Acciones → Reset de checkpoints**:
    elegí `PAR`, `2021-01` y, si corresponde, el filtro con afiliados. Consultá la cantidad sin modificar

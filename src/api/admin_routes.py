@@ -510,12 +510,13 @@ def _country(value: str) -> str:
 
 
 @admin_router.get("/history/coverage")
-def get_history_coverage(country: str = "PAR", since: str = "2021-01", session: Session = Depends(admin_session)):
+def get_history_coverage(country: str = "PAR", since: str = "2021-01", include_club_affiliates: bool = False,
+                         session: Session = Depends(admin_session)):
     try:
         code, month = _country(country), parse_month(since)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
-    return history_coverage(session, code, month)
+    return history_coverage(session, code, month, include_club_affiliates)
 
 
 class CheckpointResetRequest(BaseModel):

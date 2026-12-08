@@ -182,8 +182,9 @@
   }
   async function refreshCoverage() {
     const country = $("coverage-country").value.trim().toUpperCase(), since = $("coverage-since").value;
-    const data = await api("/history/coverage?" + new URLSearchParams({country, since}));
-    $("coverage-context").textContent = "Federación actual: " + data.country + " · Checkpoints del filtro " + data.country + " · Desde " + data.since;
+    const include_club_affiliates = $("coverage-clubs").checked ? "true" : "false";
+    const data = await api("/history/coverage?" + new URLSearchParams({country, since, include_club_affiliates}));
+    $("coverage-context").textContent = "Federación actual: " + data.country + " · Checkpoints del filtro " + (data.include_club_affiliates ? data.country + " + afiliados a clubes" : data.country) + " · Desde " + data.since;
     $("coverage-metrics").replaceChildren();
     metric("coverage-metrics", "MESES CONSULTADOS", count(data.months.length), "Hasta el mes actual");
     metric("coverage-metrics", "SIN FILAS", count(data.totals.months_without_rows), "Pendientes de importar");

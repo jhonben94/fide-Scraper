@@ -51,7 +51,7 @@
 
         <section id="section-cobertura" class="page-section" aria-labelledby="title-cobertura" hidden>
           <div class="page-heading"><div><p class="eyebrow">CALIDAD DE DATOS</p><h1 id="title-cobertura">Cobertura del historial</h1><p class="muted">Detectá meses pendientes y datos que necesitan una revisión.</p></div></div>
-          <form id="coverage-form" class="panel filter-bar"><div><label for="coverage-country">Federación</label><input id="coverage-country" value="PAR" minlength="3" maxlength="3" pattern="[A-Za-z]{3}" required></div><div><label for="coverage-since">Desde</label><input id="coverage-since" type="month" value="2021-01" required></div><button class="primary" type="submit">Consultar cobertura</button></form>
+          <form id="coverage-form" class="panel filter-bar"><div><label for="coverage-country">Federación</label><input id="coverage-country" value="PAR" minlength="3" maxlength="3" pattern="[A-Za-z]{3}" required></div><div><label for="coverage-since">Desde</label><input id="coverage-since" type="month" value="2021-01" required></div><label class="check-line"><input id="coverage-clubs" type="checkbox"> Checkpoints con afiliados a clubes</label><button class="primary" type="submit">Consultar cobertura</button></form>
           <p id="coverage-context" class="muted small"></p>
           <div id="coverage-warning" class="alert danger" role="alert" hidden></div>
           <div class="metrics" id="coverage-metrics"></div>

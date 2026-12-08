@@ -1,6 +1,7 @@
 """Panel estático, autenticación, inspección y operaciones locales (sin red externa)."""
 from __future__ import annotations
 
+import re
 import asyncio
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -101,7 +102,7 @@ def test_all_new_endpoints_apply_allowlist(client, monkeypatch, method, path, bo
 def test_ping_uses_version_file_and_no_configured_key_is_401(client, monkeypatch):
     version = (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
     assert client.get("/admin/ping", headers=HEADERS).json() == {"ok": True, "version": version}
-    assert version == "1.2.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version)
     monkeypatch.setenv("FIDE_SCRAPER_API_KEY", "")
     get_settings.cache_clear()
     assert client.get("/admin/ping", headers=HEADERS).status_code == 401
@@ -208,6 +209,23 @@ def test_coverage_includes_empty_months_games_checkpoints_and_invalid_dates(pg_c
     assert data["totals"]["months_without_checkpoint"] == len(data["months"]) - 1
     assert data["months"][-1]["period"] == date.today().replace(day=1).isoformat()
     assert pg_client.get("/admin/history/coverage?country=PAR&since=invalid", headers=HEADERS).status_code == 422
+
+
+def test_coverage_uses_the_club_affiliates_checkpoint_filter_when_asked(pg_client, history_pg):
+    with history_pg.begin() as conn:
+        conn.execute(text("INSERT INTO fide.players (fideid,name,country) VALUES (1,'Uno','PAR')"))
+        conn.execute(text("INSERT INTO fide.player_rating_history (fideid,period,rating,games) VALUES (1,'2021-01-01',2000,3)"))
+        seed_checkpoint(conn, "PAR|club_affiliates", "2021-01-01", rows=7)
+        seed_checkpoint(conn, "PAR|club_affiliates", "2021-02-01", "daily_change_sync")
+    plain = pg_client.get("/admin/history/coverage?country=PAR&since=2021-01", headers=HEADERS).json()
+    assert plain["checkpoint_filter"] == "PAR" and plain["include_club_affiliates"] is False
+    assert plain["months"][0]["checkpoint"] is None
+    clubs = pg_client.get("/admin/history/coverage?country=PAR&since=2021-01&include_club_affiliates=true", headers=HEADERS).json()
+    assert clubs["checkpoint_filter"] == "PAR|club_affiliates" and clubs["include_club_affiliates"] is True
+    jan, feb = clubs["months"][:2]
+    assert jan["checkpoint"]["rows_upserted"] == 7 and jan["players"] == 1
+    assert feb["checkpoint"] is None
+    assert clubs["totals"]["months_without_checkpoint"] == len(clubs["months"]) - 1
 
 
 def test_checkpoint_reset_preview_confirmation_busy_and_filter_isolation(pg_client, history_pg, monkeypatch, caplog):

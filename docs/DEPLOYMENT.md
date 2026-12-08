@@ -261,7 +261,7 @@ Las cuatro secciones son:
   meses confirmados, omitidos, con error y en curso, consultando el job cada 3 segundos. El polling
   se detiene al terminar, cerrar sesión o salir de la página. Los jobs siguen siendo solo en memoria.
 - **Cobertura**: jugadores del país por mes, partidas no nulas por modalidad, último checkpoint del
-  filtro exacto del país y ZIP presentes. Resalta meses vacíos, sin checkpoint, caídas de jugadores
+  filtro exacto del país (con o sin afiliados a clubes, según la casilla) y ZIP presentes. Resalta meses vacíos, sin checkpoint, caídas de jugadores
   superiores al 10 % y modalidades con menos del 50 % de filas con partidas. El indicador de fechas
   fuera del día 1 revisa toda la tabla. La federación corresponde al catálogo actual `fide.players`.
 - **Acciones**: backfill desde un mes o para un mes específico, sincronización diaria, catálogo actual
