@@ -103,6 +103,11 @@ class ImportHistoryRequest(BaseModel):
         default=False,
         description="Solo válido si se proporciona period. Usa los ZIP actuales (standard/rapid/blitz_rating_list_xml.zip).",
     )
+    since: Optional[str] = Field(
+        default=None,
+        description="Backfill mensual desde YYYY-MM-01 hasta hoy (ignora months/period_scope). Antes de "
+        "sep-2012 usa los TXT estándar; los meses sin lista quedan en el checkpoint.",
+    )
     countries: Optional[list[str]] = Field(
         default=None,
         description="Códigos federación FIDE (ej. PAR); solo esos jugadores se persisten",
@@ -149,6 +154,19 @@ class ImportHistoryRequest(BaseModel):
                 if "YYYY-MM-01" in str(e):
                     raise
                 raise ValueError("period debe tener formato YYYY-MM-DD") from e
+        return self
+
+    @model_validator(mode="after")
+    def _since_must_be_first_day(self):
+        if self.since is not None:
+            try:
+                parsed = date.fromisoformat(self.since)
+            except ValueError as e:
+                raise ValueError("since debe tener formato YYYY-MM-01") from e
+            if parsed.day != 1 or parsed < date(2000, 1, 1):
+                raise ValueError("since debe ser el primer día de un mes desde 2000 (YYYY-MM-01)")
+            if self.period is not None:
+                raise ValueError("No combinar since con period")
         return self
 
     @model_validator(mode="after")
@@ -310,6 +328,7 @@ def _run_job(job_id: str) -> None:
                 fide_ids=fid,
                 explicit_period=req.get("period"),
                 use_current_files=bool(req.get("use_current_files", False)),
+                since=date.fromisoformat(req["since"]) if req.get("since") else None,
             )
         elif job["type"] == "import-modality-flags":
             req = job["request"]
@@ -335,7 +354,9 @@ def _run_job(job_id: str) -> None:
             raise RuntimeError(f"Tipo de job no soportado: {job['type']}")
 
         with _jobs_lock:
-            job["status"] = "success"
+            job["status"] = "failed" if result.get("periods_failed") else "success"
+            if result.get("periods_failed"):
+                job["error"] = f"Fallaron {len(result['periods_failed'])} períodos; ver result.periods_failed"
             job["result"] = result
             job["finished_at"] = _utc_now_iso()
     except Exception as exc:

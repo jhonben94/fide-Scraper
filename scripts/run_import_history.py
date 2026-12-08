@@ -34,6 +34,15 @@ def _load_fide_ids_from_file(path: str) -> frozenset[int]:
     return frozenset(out)
 
 
+def _parse_since(raw: str | None):
+    if not raw:
+        return None
+    from datetime import date
+
+    year, month = raw.strip()[:7].split("-")
+    return date(int(year), int(month), 1)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Importar historial de ratings FIDE para Progress")
     parser.add_argument(
@@ -67,6 +76,14 @@ def main():
         help="Solo válido con --period. Usa los ZIP actuales (standard/rapid/blitz_rating_list_xml.zip).",
     )
     parser.add_argument(
+        "--since",
+        type=str,
+        default=None,
+        metavar="YYYY-MM",
+        help="Backfill mensual desde ese mes hasta hoy (ej. 2001-01). Antes de sep-2012 usa los TXT "
+        "estándar de FIDE; los meses sin lista quedan marcados en el checkpoint. Usar con --skip-completed.",
+    )
+    parser.add_argument(
         "--country",
         action="append",
         dest="countries",
@@ -98,6 +115,9 @@ def main():
         metavar="PATH",
         help="Archivo con un FIDE ID por línea (# comentarios). Se unen con --fide-id.",
     )
+    parser.add_argument("--no-cache", action="store_true", help="No leer ni escribir caché de ZIP históricos")
+    parser.add_argument("--cache-max-age-days", type=int, default=None, help="Borrar caché de más de N días (0: conservar)")
+    parser.add_argument("--workers", type=int, choices=range(1, 4), default=1, help="Meses en paralelo, cada uno con su sesión (1–3)")
     args = parser.parse_args()
 
     if args.use_current_files and not args.period:
@@ -149,8 +169,14 @@ def main():
             fide_ids=fid,
             explicit_period=args.period,
             use_current_files=bool(args.use_current_files),
+            since=_parse_since(args.since),
+            no_cache=args.no_cache,
+            cache_max_age_days=args.cache_max_age_days,
+            workers=args.workers,
         )
         logger.info("Resultado: %s", result)
+        if result.get("periods_failed"):
+            sys.exit(1)
     except Exception as e:
         logger.exception("Error durante la importación: %s", e)
         sys.exit(1)

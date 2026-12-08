@@ -4,7 +4,7 @@ from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_add
 from functools import lru_cache
 from typing import Optional, Union
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     # Lista combinada oficial STD+RPD+BLZ (~48 MB en download_lists.phtml); no usar _foa si querés los mismos datos que la web.
     fide_xml_url: str = "https://ratings.fide.com/download/players_list_xml.zip"
     export_path: str = "data/exports"
+    fide_download_deadline_sec: float = Field(default=300, gt=0)
+    fide_download_idle_timeout_sec: float = Field(default=120, gt=0)
+    fide_download_attempts: int = Field(default=3, ge=1, le=10)
+    fide_history_period_pause_sec: float = Field(default=20, ge=0)
+    fide_history_cache_max_age_days: int = Field(default=30, ge=0)
     log_level: str = "INFO"
     # Si se define, todas las rutas /players/* exigen header X-API-Key (salvo documentación interna)
     fide_scraper_api_key: Optional[str] = Field(default=None, description="API key opcional para FastAPI")
@@ -50,6 +55,13 @@ class Settings(BaseSettings):
         default=False,
         description="Incluir también jugadores con club asignado (OR con filtro de países) en import_history",
     )
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def normalize_database_url(cls, value: str) -> str:
+        if value.startswith("postgresql://"):
+            return "postgresql+psycopg2://" + value[len("postgresql://"):]
+        return value
 
     def parsed_admin_allowlist(
         self,

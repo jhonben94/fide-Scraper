@@ -12,6 +12,11 @@ Todas las opciones se configuran mediante variables de entorno.
 | `FIDE_SCRAPER_ADMIN_ALLOWLIST` | str | *(vacío)* | Allowlist para `/admin/*` (IPs/CIDRs separados por coma). Vacío: solo API key |
 | `FIDE_SCRAPER_TRUST_FORWARDED_FOR` | bool | `true` | Si está en `true`, usa el primer `X-Forwarded-For` para la allowlist |
 | `EXPORT_PATH` | str | `data/exports` | Directorio para exportaciones JSON/CSV |
+| `FIDE_DOWNLOAD_DEADLINE_SEC` | float | `300` | Plazo total por intento (cabeceras + cuerpo) |
+| `FIDE_DOWNLOAD_IDLE_TIMEOUT_SEC` | float | `120` | Timeout de inactividad HTTP |
+| `FIDE_DOWNLOAD_ATTEMPTS` | int | `3` | Intentos por descarga (1–10) |
+| `FIDE_HISTORY_PERIOD_PAUSE_SEC` | float | `20` | Pausa entre meses del backfill |
+| `FIDE_HISTORY_CACHE_MAX_AGE_DAYS` | int | `30` | Antigüedad máxima de caché; 0 conserva todo |
 | `LOG_LEVEL` | str | `INFO` | Nivel de log (DEBUG, INFO, WARNING, ERROR) |
 | `FIDE_HISTORY_COUNTRY_CODES` | str | *(vacío)* | CSV de códigos FIDE para `scripts.run_import_history` cuando no pasás `--country` (ej. `PAR`) |
 | `FIDE_HISTORY_PERIOD_SCOPE` | str | `rolling_months` | `current_year` o `rolling_months` si no usás `--current-year` / `--period-scope` en CLI |
@@ -63,3 +68,8 @@ El historial mensual usa la página de archivo FIDE (`a_download.php`); el impor
 ```bash
 python -m scripts.run_import --period 2024-12-01
 ```
+
+
+`DATABASE_URL=postgresql://…` se normaliza a `postgresql+psycopg2://…`.
+Los ZIP históricos se guardan bajo `EXPORT_PATH/cache`; montar este directorio en un volumen.
+Ver [HISTORY-BACKFILL.md](HISTORY-BACKFILL.md) para las opciones de caché, recuperación y reproceso.

@@ -126,19 +126,15 @@ mecanismos de escritura sobre la misma tabla:
 | Mecanismo | Cadencia | Qué escribe | Para qué sirve |
 |---|---|---|---|
 | Backfill mensual (`run_import_history`, `_month_periods`/`current_year`) | 1 vez al mes | Snapshot **denso**: una fila por jugador por mes calendario | Selector de "ver el ranking de tal mes" (histórico) |
-| Sincronización diaria (`run_daily_change_sync`) | Diaria (o la que se configure) | **Solo** las filas cuyo rating cambió desde la última corrida — incluida la baja explícita a NULL de una modalidad que deja de figurar | "Subidas del mes", "Nuevos rankeados", posición vigente, Trayectoria |
+| Sincronización diaria (`run_daily_change_sync`) | Diaria (o la que se configure) | **Solo** las filas cuyo rating o partidas cambiaron desde la última corrida — incluida la baja explícita a NULL de una modalidad que deja de figurar | "Subidas del mes", "Nuevos rankeados", posición vigente, Trayectoria |
 
-La sincronización diaria trata la tabla como un **log de cambios** (slowly-changing-dimension),
-no como una foto completa por corrida: compara, jugador por jugador, el valor entrante contra el
-último conocido (`DISTINCT ON (fideid) ... ORDER BY period DESC`) y solo persiste donde hay una
-diferencia real. Esto la hace correr todos los días sin generar una fila por jugador por día — el
-volumen queda acotado a cambios de Elo reales, no a la cadencia de ejecución — y sin romper el
-snapshot mensual, que sigue siendo la fuente para navegar meses históricos.
-
-Las lecturas de "vigente" en `PublicResource` (gainers, nuevos rankeados) resuelven el valor de
-cada jugador con el mismo patrón **as-of** (último valor conocido hasta una fecha de corte), en
-vez de comparar contra el vecino inmediato en la tabla — así el resultado es correcto sea cual
-sea la mezcla de filas densas (mensuales) y dispersas (diarias) que haya entre medio.
+La tabla mantiene una única fila por jugador y mes (`period` siempre día 1). El job diario compara
+los tres ratings y tres contadores contra el último estado conocido, y actualiza el snapshot del
+mes de observación únicamente cuando cambia el estado, incluidas las bajas a NULL. Se pierde la
+granularidad dentro del mes. Los meses anteriores siguen disponibles para las consultas as-of.
+La migración V54 conserva las observaciones antiguas y los snapshots afectados en una tabla de archivo.
+El backfill oficial confirma cada mes y su checkpoint de manera independiente; los checkpoints diarios
+no sirven para omitir snapshots mensuales. Ver [HISTORY-BACKFILL.md](HISTORY-BACKFILL.md).
 
 - **Recomendación**: `fide-import` + `fide-import-history` el día 1 de cada mes; `fide-daily-sync`
   todos los días (ver [DEPLOYMENT.md](DEPLOYMENT.md#actualización-snapshot-mensual--sincronización-diaria)).

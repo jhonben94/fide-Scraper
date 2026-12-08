@@ -101,7 +101,7 @@ Tres jobs con roles distintos, pensados para correr juntos, no uno en reemplazo 
   de jugador. Corré esto **todos los días**: si solo corre el mes 1, el ranking en vivo queda
   desactualizado el resto del mes aunque el historial (abajo) esté al día.
 - **Sincronización diaria de historial** (`fide-daily-sync`): descarga los ZIP *actuales* de FIDE
-  y solo escribe en `fide.player_rating_history` las filas donde el rating realmente cambió desde
+  y solo escribe en `fide.player_rating_history` las filas donde el rating o las partidas cambiaron desde
   la última corrida (incluida la baja explícita a NULL si un jugador deja de figurar en una
   modalidad). No genera una fila por jugador por día — el volumen queda acotado a cambios
   reales — y es lo que mantiene frescos "Subidas del mes", "Nuevos rankeados" y el gráfico de
@@ -109,7 +109,7 @@ Tres jobs con roles distintos, pensados para correr juntos, no uno en reemplazo 
 - **Snapshot mensual denso** (`fide-import-history`, sin `use_current_files`): deja una fila por
   jugador por calendario-mes en `fide.player_rating_history` — es lo que sostiene el selector de
   "ver el ranking de tal mes" en el sitio público. Esto sí alcanza con **una vez al mes**: no
-  compite con el daily-sync (conviven en la misma tabla, ver
+  comparte el snapshot del mes actual con el daily-sync (ver
   [ARCHITECTURE.md](ARCHITECTURE.md#frecuencia-de-actualización-fide-y-estrategia-de-almacenamiento)).
 
 ```cron
@@ -239,3 +239,10 @@ uvicorn src.api.main:app --host 0.0.0.0 --port 8000
 - Revisa los logs: `docker compose logs app`.
 - Verifica que la importación se haya ejecutado al menos una vez.
 - Comprueba que las tablas existan: `init_db` se ejecuta al arrancar.
+
+
+### Recuperación histórica e imagen multi-arquitectura
+
+Ver [HISTORY-BACKFILL.md](HISTORY-BACKFILL.md) para publicar amd64/arm64 con buildx,
+retomar backfills y aplicar V54 antes de reprocesar PAR desde 2021. El directorio `EXPORT_PATH`
+debe ser persistente para reutilizar la caché entre contenedores.

@@ -13,7 +13,7 @@ from src.models import Base
 def get_engine(url: str | None = None):
     """Crea el engine de SQLAlchemy."""
     settings = get_settings()
-    database_url = url or settings.database_url
+    database_url = settings.normalize_database_url(url or settings.database_url)
     kwargs = {"pool_pre_ping": True}
     if not database_url.startswith("sqlite"):
         kwargs.update(
@@ -40,9 +40,9 @@ def init_db(engine=None):
 
 
 @contextmanager
-def get_db_session() -> Generator[Session, None, None]:
+def get_db_session(engine=None) -> Generator[Session, None, None]:
     """Context manager para obtener una sesión de base de datos."""
-    session_factory = get_session_factory()
+    session_factory = sessionmaker(bind=engine, autoflush=False) if engine is not None else get_session_factory()
     session = session_factory()
     try:
         yield session

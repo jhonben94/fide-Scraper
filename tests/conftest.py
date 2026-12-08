@@ -97,7 +97,7 @@ def mock_downloader():
         xml_rpd = _create_mock_xml("rapid_rating_list_xml.xml")
         xml_blz = _create_mock_xml("blitz_rating_list_xml.xml")
 
-        def side_effect(url: str):
+        def side_effect(url: str, **kwargs):
             if "standard" in url:
                 content = xml_std
             elif "rapid" in url:
@@ -124,3 +124,42 @@ def mock_downloader():
             "mock_extract": mock_extract,
             "mock_extract_dl": mock_extract_dl,
         }
+
+
+@pytest.fixture(autouse=True)
+def history_test_settings(monkeypatch, tmp_path):
+    from src.config import get_settings
+    monkeypatch.setenv("FIDE_HISTORY_PERIOD_PAUSE_SEC", "0")
+    monkeypatch.setenv("EXPORT_PATH", str(tmp_path / "exports"))
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+@pytest.fixture
+def http_server():
+    """Servidor local real: permite probar lecturas bloqueadas y respuestas consecutivas."""
+    from contextlib import contextmanager
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    @contextmanager
+    def serve(respond):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                respond(self)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    return serve

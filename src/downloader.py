@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import os
 import re
 import shutil
 import tempfile
+import time
 import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -40,27 +43,82 @@ def discover_period_archive_xml_zip_urls(period: str) -> dict[str, str]:
         Diccionario con claves ``standard``, ``rapid``, ``blitz`` y URL completa a cada ZIP.
     """
     url = f"{FIDE_ARCHIVE_DOWNLOAD_PAGE}?period={period}"
-    logger.info("Resolviendo enlaces de archivo FIDE: %s", url)
-    with httpx.Client(timeout=120.0, follow_redirects=True) as client:
-        response = client.get(url)
-        response.raise_for_status()
-        html = response.text
-    found: dict[str, str] = {}
-    for match in re.finditer(
-        r"https://ratings\.fide\.com/download/(standard|rapid|blitz)_\w+_xml\.zip",
-        html,
-        flags=re.IGNORECASE,
-    ):
-        kind = match.group(1).lower()
-        if kind not in found:
-            found[kind] = match.group(0)
-    required = ("standard", "rapid", "blitz")
-    missing = [k for k in required if k not in found]
-    if missing:
-        raise ValueError(
-            f"No se encontraron enlaces XML de archivo para period={period}; faltan: {missing}"
-        )
-    return {k: found[k] for k in required}
+    for attempt in range(len(ARCHIVE_RETRY_DELAYS) + 1):
+        try:
+            html = _fetch_archive_html(url)
+            found: dict[str, str] = {}
+            for match in re.finditer(
+                r"https://ratings\.fide\.com/download/(standard|rapid|blitz)_\w+_xml\.zip",
+                html, flags=re.IGNORECASE,
+            ):
+                found.setdefault(match.group(1).lower(), match.group(0))
+            if "standard" not in found:
+                raise ArchiveUnavailable(f"FIDE no devolvió enlaces para period={period}; posible límite de pedidos")
+            return found
+        except (ArchiveUnavailable, httpx.HTTPError, TimeoutError) as exc:
+            if attempt == len(ARCHIVE_RETRY_DELAYS):
+                raise ArchiveUnavailable(f"Archivo FIDE inaccesible para period={period}") from exc
+            delay = ARCHIVE_RETRY_DELAYS[attempt]
+            logger.warning("%s; reintento en %s s", exc, delay)
+            time.sleep(delay)
+
+
+def _fetch_archive_html(url: str) -> str:
+    async def fetch() -> str:
+        settings = get_settings()
+        async with asyncio.timeout(settings.fide_download_deadline_sec):
+            async with httpx.AsyncClient(timeout=settings.fide_download_idle_timeout_sec, follow_redirects=True) as client:
+                response = await client.get(url)
+                response.raise_for_status()
+                return response.text
+    return asyncio.run(fetch())
+
+
+ARCHIVE_RETRY_DELAYS = (60, 180, 360)
+
+
+class ArchiveUnavailable(ValueError):
+    """Una respuesta vacía o fallida no demuestra que FIDE no publicó la lista."""
+
+
+# Desde sep-2012 FIDE publica listas XML por modalidad en el archivo; antes solo hay TXT estándar
+# de ancho fijo con nombre {mes}{aa}frl.zip (trimestral hasta 2008, bimestral 2009-2012).
+LEGACY_LAST_PERIOD = "2012-08-01"
+_MONTH_ABBR = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+
+def is_legacy_period(period: str) -> bool:
+    return period <= LEGACY_LAST_PERIOD
+
+
+def legacy_txt_zip_url(period: str) -> str:
+    """URL del TXT antiguo de un periodo ``YYYY-MM-01`` (ej. 2005-01-01 → jan05frl.zip)."""
+    year, month = int(period[0:4]), int(period[5:7])
+    return f"https://ratings.fide.com/download/{_MONTH_ABBR[month - 1]}{year % 100:02d}frl.zip"
+
+
+class ListNotPublished(Exception):
+    """FIDE no publicó lista ese mes (antes de 2012 no eran mensuales)."""
+
+
+@contextmanager
+def extracted_txt_from_zip_url(zip_url: str, *, cache_path: Path | None = None) -> Iterator[Path]:
+    """Extrae el TXT legado; solo un 404 explícito significa lista no publicada."""
+    with tempfile.TemporaryDirectory() as tmp:
+        txt_path = Path(tmp) / "players.txt"
+        try:
+            with _zip_from_url(zip_url, cache_path) as zip_path:
+                with zipfile.ZipFile(zip_path) as zf:
+                    names = [n for n in zf.namelist() if n.lower().endswith(".txt")]
+                    if not names:
+                        raise ValueError(f"ZIP sin TXT: {zip_url}")
+                    with zf.open(names[0]) as src, txt_path.open("wb") as dst:
+                        shutil.copyfileobj(src, dst, length=CHUNK)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                raise ListNotPublished(zip_url) from exc
+            raise
+        yield txt_path
 
 
 def get_current_xml_zip_urls() -> dict[str, str]:
@@ -85,16 +143,116 @@ def _build_url(period: str | None) -> str:
     return url
 
 
+async def _download_attempt(url: str, dest: Path) -> None:
+    settings = get_settings()
+    # La cancelación async interrumpe también una lectura SSL sin datos. Un chequeo
+    # del reloj dentro de iter_bytes no puede hacerlo mientras el socket esté bloqueado.
+    async with asyncio.timeout(settings.fide_download_deadline_sec):
+        async with httpx.AsyncClient(timeout=settings.fide_download_idle_timeout_sec, follow_redirects=True) as client:
+            async with client.stream("GET", url) as response:
+                response.raise_for_status()
+                received = 0
+                with dest.open("wb") as out:
+                    async for chunk in response.aiter_bytes(chunk_size=CHUNK):
+                        out.write(chunk)
+                        received += len(chunk)
+                expected = response.headers.get("content-length")
+                if expected and not response.headers.get("content-encoding") and received != int(expected):
+                    raise ValueError(f"Descarga incompleta: {received}/{expected} bytes")
+                if received == 0:
+                    raise ValueError("Descarga vacía")
+
+
 def _stream_download_to_file(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with httpx.Client(timeout=120.0, follow_redirects=True) as client:
-        with client.stream("GET", url) as response:
-            response.raise_for_status()
-            with open(dest, "wb") as out:
-                for chunk in response.iter_bytes(chunk_size=CHUNK):
-                    if chunk:
-                        out.write(chunk)
-    logger.info("ZIP guardado en disco: %s (%d bytes)", dest, dest.stat().st_size)
+    settings = get_settings()
+    for attempt in range(settings.fide_download_attempts):
+        try:
+            asyncio.run(_download_attempt(url, dest))
+            logger.info("Descarga guardada: %s (%d bytes)", dest, dest.stat().st_size)
+            return
+        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+            dest.unlink(missing_ok=True)
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404:
+                raise
+            if attempt + 1 == settings.fide_download_attempts:
+                raise
+            logger.warning("Falló descarga %s (intento %d): %s", url, attempt + 1, exc)
+            time.sleep(min(2 ** attempt, 10))
+        except BaseException:
+            dest.unlink(missing_ok=True)
+            raise
+
+
+def _valid_cached_zip(path: Path, url: str) -> bool:
+    try:
+        metadata = json.loads(path.with_suffix(".json").read_text())
+        if metadata != {"url": url, "size": path.stat().st_size} or path.stat().st_size == 0:
+            return False
+        with zipfile.ZipFile(path) as zf:
+            return bool(zf.infolist())
+    except (OSError, ValueError, zipfile.BadZipFile):
+        return False
+
+
+@contextmanager
+def _zip_from_url(url: str, cache_path: Path | None = None) -> Iterator[Path]:
+    if cache_path is not None and _valid_cached_zip(cache_path, url):
+        logger.info("Reutilizando ZIP: %s", cache_path)
+        try:
+            yield cache_path
+        except zipfile.BadZipFile:
+            cache_path.unlink(missing_ok=True)
+            cache_path.with_suffix(".json").unlink(missing_ok=True)
+            raise
+        return
+    directory = cache_path.parent if cache_path is not None else None
+    if directory is not None:
+        directory.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(suffix=".part", dir=directory)
+    os.close(fd)
+    partial = Path(name)
+    try:
+        _stream_download_to_file(url, partial)
+        with zipfile.ZipFile(partial) as zf:
+            if not zf.infolist():
+                raise ValueError(f"ZIP vacío: {url}")
+        if cache_path is not None:
+            # Publicar solo archivos completos y metadatos coherentes, nunca un parcial.
+            size = partial.stat().st_size
+            metadata = partial.with_suffix(".json.part")
+            try:
+                metadata.write_text(json.dumps({"url": url, "size": size}))
+                partial.replace(cache_path)
+                metadata.replace(cache_path.with_suffix(".json"))
+            finally:
+                metadata.unlink(missing_ok=True)
+            try:
+                yield cache_path
+            except zipfile.BadZipFile:
+                cache_path.unlink(missing_ok=True)
+                cache_path.with_suffix(".json").unlink(missing_ok=True)
+                raise
+        else:
+            yield partial
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def clean_history_cache(max_age_days: int | None = None) -> int:
+    settings = get_settings()
+    days = settings.fide_history_cache_max_age_days if max_age_days is None else max_age_days
+    if days < 0:
+        raise ValueError("cache_max_age_days debe ser >= 0")
+    if days == 0:
+        return 0
+    cutoff = time.time() - days * 86400
+    removed = 0
+    for path in (Path(settings.export_path) / "cache").glob("*/*"):
+        if path.is_file() and path.stat().st_mtime < cutoff:
+            path.unlink(missing_ok=True)
+            removed += 1
+    return removed
 
 
 def _pick_xml_entry(xml_names: list[str]) -> str:
@@ -131,30 +289,13 @@ def _extract_first_xml_from_zip(zip_path: Path, xml_path: Path) -> str:
 
 
 @contextmanager
-def extracted_xml_from_zip_url(zip_url: str) -> Iterator[Path]:
-    """
-    Descarga un ZIP desde una URL absoluta, extrae el XML elegido a un temporal y hace yield de la ruta.
-    """
-    logger.info("Descargando datos FIDE desde %s", zip_url)
-
-    fd_zip, zip_str = tempfile.mkstemp(suffix=".zip")
-    os.close(fd_zip)
-    zip_path = Path(zip_str)
-
-    fd_xml, xml_str = tempfile.mkstemp(suffix=".xml")
-    os.close(fd_xml)
-    xml_path = Path(xml_str)
-
-    try:
-        _stream_download_to_file(zip_url, zip_path)
-        _extract_first_xml_from_zip(zip_path, xml_path)
+def extracted_xml_from_zip_url(zip_url: str, *, cache_path: Path | None = None) -> Iterator[Path]:
+    """Descarga o reutiliza el ZIP y extrae su XML a un temporal."""
+    with tempfile.TemporaryDirectory() as tmp:
+        xml_path = Path(tmp) / "players.xml"
+        with _zip_from_url(zip_url, cache_path) as zip_path:
+            _extract_first_xml_from_zip(zip_path, xml_path)
         yield xml_path
-    finally:
-        for p in (xml_path, zip_path):
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 @contextmanager

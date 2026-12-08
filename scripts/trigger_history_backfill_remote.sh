@@ -10,6 +10,9 @@
 #   FIDE_HISTORY_MONTHS       - default: 60 (5 años)
 #   FIDE_HISTORY_PERIOD_SCOPE - default: rolling_months
 #   FIDE_HISTORY_SKIP_COMPLETED - default: false ("true" para omitir períodos ya en checkpoint)
+#   FIDE_HISTORY_SINCE        - YYYY-MM-01: backfill mensual desde esa fecha (ignora MONTHS/PERIOD_SCOPE).
+#                               Ej. 2001-01-01 para toda la historia (TXT antes de sep-2012). Usar con
+#                               FIDE_HISTORY_SKIP_COMPLETED=true para retomar si se corta.
 #   FIDE_SYNC_MAX_WAIT_SEC    - timeout de espera del job (default: 10800 = 3h; 60 meses puede tardar)
 #   FIDE_SYNC_POLL_SEC        - intervalo de polling (default: 30)
 
@@ -19,6 +22,7 @@ FIDE_SCRAPER_URL="${FIDE_SCRAPER_URL:-https://fide.squareone.kahani.dev}"
 MONTHS="${FIDE_HISTORY_MONTHS:-60}"
 PERIOD_SCOPE="${FIDE_HISTORY_PERIOD_SCOPE:-rolling_months}"
 SKIP_COMPLETED="${FIDE_HISTORY_SKIP_COMPLETED:-false}"
+SINCE="${FIDE_HISTORY_SINCE:-}"
 MAX_WAIT_SECONDS="${FIDE_SYNC_MAX_WAIT_SEC:-10800}"
 POLL_INTERVAL="${FIDE_SYNC_POLL_SEC:-30}"
 
@@ -31,7 +35,7 @@ echo "Disparando backfill histórico: ${MONTHS} meses, scope=${PERIOD_SCOPE}, sk
 job_response=$(curl -sS -X POST "${FIDE_SCRAPER_URL}/admin/import-history" \
   -H "Content-Type: application/json" \
   -H "X-API-Key: ${FIDE_SCRAPER_API_KEY}" \
-  -d "{\"months\": ${MONTHS}, \"period_scope\": \"${PERIOD_SCOPE}\", \"countries\": [\"PAR\"], \"include_club_affiliates\": true, \"skip_completed\": ${SKIP_COMPLETED}}")
+  -d "{\"months\": ${MONTHS}, \"period_scope\": \"${PERIOD_SCOPE}\", \"countries\": [\"PAR\"], \"include_club_affiliates\": true, \"skip_completed\": ${SKIP_COMPLETED}${SINCE:+, \"since\": \"${SINCE}\"}}")
 
 job_id=$(echo "$job_response" | grep -o '"job_id":"[^"]*"' | head -1 | cut -d'"' -f4)
 

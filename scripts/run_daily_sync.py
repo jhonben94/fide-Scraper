@@ -45,7 +45,7 @@ def main():
         type=str,
         default=None,
         metavar="YYYY-MM-DD",
-        help="Fecha a usar como period de las filas de cambio (default: hoy)",
+        help="Fecha de observación; se guarda el primer día del mes (default: mes actual)",
     )
     args = parser.parse_args()
 

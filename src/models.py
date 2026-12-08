@@ -3,7 +3,7 @@
 from datetime import date, datetime
 from typing import Any, Dict, Optional
 
-from sqlalchemy import BigInteger, Date, DateTime, Index, Integer, String, UniqueConstraint, func
+from sqlalchemy import BigInteger, Date, DateTime, Index, Integer, SmallInteger, String, UniqueConstraint, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -24,6 +24,10 @@ class PlayerRatingHistory(Base):
     rating: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     rapid_rating: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     blitz_rating: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # Partidas valoradas en el periodo (columna agregada por la migración V49 del backend).
+    games: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    rapid_games: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    blitz_games: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("fideid", "period", name="uq_player_rating_history_fideid_period"),
@@ -78,6 +82,11 @@ class Player(Base):
     flag_std: Mapped[Optional[str]] = mapped_column(String(5), nullable=True)
     flag_rpd: Mapped[Optional[str]] = mapped_column(String(5), nullable=True)
     flag_blz: Mapped[Optional[str]] = mapped_column(String(5), nullable=True)
+    # K publicado por FIDE en la lista (<k>, <rapid_k>, <blitz_k>); base del Elo en vivo del backend.
+    # Columnas creadas por la migración V44 del backend (desplegar el backend antes que el scraper).
+    k_std: Mapped[Optional[int]] = mapped_column(SmallInteger, nullable=True)
+    k_rpd: Mapped[Optional[int]] = mapped_column(SmallInteger, nullable=True)
+    k_blz: Mapped[Optional[int]] = mapped_column(SmallInteger, nullable=True)
     foa_title: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     foa_rating: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
@@ -108,6 +117,9 @@ class Player(Base):
             "flag_std": self.flag_std,
             "flag_rpd": self.flag_rpd,
             "flag_blz": self.flag_blz,
+            "k_std": self.k_std,
+            "k_rpd": self.k_rpd,
+            "k_blz": self.k_blz,
             "foa_title": self.foa_title,
             "foa_rating": self.foa_rating,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,

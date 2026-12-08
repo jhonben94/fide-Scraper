@@ -184,3 +184,20 @@ Los datos van a la **misma PostgreSQL que el backend** (base `clubsync`, esquema
 ## Licencia
 
 Apache 2.0
+
+
+## Historial mensual reanudable
+
+```bash
+python -m scripts.run_import_history --since 2022-01 --country PAR --skip-completed
+```
+
+Cada mes confirma filas y checkpoint juntos; un error revierte solo ese mes y la CLI termina con
+código 1 si hubo fallos. Se reutilizan ZIP bajo `EXPORT_PATH/cache`; `--no-cache`,
+`--cache-max-age-days N` y `--workers 1..3` controlan caché y paralelismo. Las descargas tienen
+plazo total de 300 s por intento y timeout de inactividad de 120 s. Entre meses se esperan 20 s.
+`postgresql://` funciona directamente usando psycopg2.
+
+La sincronización diaria guarda el primer día del mes y actualiza también las partidas.
+Ver [backfill, variables, migración V54, reproceso desde 2021 y benchmarks](docs/HISTORY-BACKFILL.md).
+La imagen admite `linux/amd64` y `linux/arm64`; ver ese documento para compilar/publicar con buildx.

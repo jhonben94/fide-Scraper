@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Lock
 from collections.abc import Callable, Iterator
 from datetime import date, datetime, timezone
 from typing import Literal, Optional
@@ -12,17 +17,28 @@ from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from src.config import get_settings
 from src.database import get_db_session, get_engine, init_db
-from src.downloader import discover_period_archive_xml_zip_urls, extracted_xml_from_zip_url, get_current_xml_zip_urls
+from src.downloader import (
+    ListNotPublished,
+    clean_history_cache,
+    _valid_cached_zip,
+    discover_period_archive_xml_zip_urls,
+    extracted_txt_from_zip_url,
+    extracted_xml_from_zip_url,
+    get_current_xml_zip_urls,
+    is_legacy_period,
+    legacy_txt_zip_url,
+)
 from src.models import HistoryImportCheckpoint, Player, PlayerRatingHistory
-from src.parser import parse_players_xml_path
+from src.parser import parse_legacy_txt_path, parse_players_xml_path
 from src.services.club_affiliates import load_affiliated_fideids
 
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 5000
 
-PeriodScope = Literal["rolling_months", "current_year"]
+PeriodScope = Literal["rolling_months", "current_year", "since"]
 
 # Las listas RPD/BLZ de FIDE usan el tag <rating> para su modalidad; se mapean a columnas distintas.
 _HISTORY_KIND_ORDER: tuple[tuple[str, Callable[[dict], dict]], ...] = (
@@ -33,6 +49,9 @@ _HISTORY_KIND_ORDER: tuple[tuple[str, Callable[[dict], dict]], ...] = (
             "rating": p.get("rating"),
             "rapid_rating": None,
             "blitz_rating": None,
+            "games": p.get("games"),
+            "rapid_games": None,
+            "blitz_games": None,
         },
     ),
     (
@@ -42,6 +61,10 @@ _HISTORY_KIND_ORDER: tuple[tuple[str, Callable[[dict], dict]], ...] = (
             "rating": None,
             "rapid_rating": p.get("rating"),
             "blitz_rating": None,
+            "games": None,
+            # Las listas por modalidad usan <games> (o <rapid_games> en la combinada).
+            "rapid_games": p.get("rapid_games") if p.get("rapid_games") is not None else p.get("games"),
+            "blitz_games": None,
         },
     ),
     (
@@ -51,6 +74,9 @@ _HISTORY_KIND_ORDER: tuple[tuple[str, Callable[[dict], dict]], ...] = (
             "rating": None,
             "rapid_rating": None,
             "blitz_rating": p.get("rating"),
+            "games": None,
+            "rapid_games": None,
+            "blitz_games": p.get("blitz_games") if p.get("blitz_games") is not None else p.get("games"),
         },
     ),
 )
@@ -70,6 +96,9 @@ def _batch_upsert_history(session: Session, batch: list[dict], period: date) -> 
                 "rating": p.get("rating"),
                 "rapid_rating": p.get("rapid_rating"),
                 "blitz_rating": p.get("blitz_rating"),
+                "games": p.get("games"),
+                "rapid_games": p.get("rapid_games"),
+                "blitz_games": p.get("blitz_games"),
             }
             for p in batch
         ]
@@ -81,6 +110,9 @@ def _batch_upsert_history(session: Session, batch: list[dict], period: date) -> 
             "rating": func.coalesce(stmt.excluded.rating, tbl.c.rating),
             "rapid_rating": func.coalesce(stmt.excluded.rapid_rating, tbl.c.rapid_rating),
             "blitz_rating": func.coalesce(stmt.excluded.blitz_rating, tbl.c.blitz_rating),
+            "games": func.coalesce(stmt.excluded.games, tbl.c.games),
+            "rapid_games": func.coalesce(stmt.excluded.rapid_games, tbl.c.rapid_games),
+            "blitz_games": func.coalesce(stmt.excluded.blitz_games, tbl.c.blitz_games),
         },
     )
     session.execute(stmt)
@@ -112,6 +144,22 @@ def _month_periods(months: int) -> list[date]:
             year -= 1
         periods.append(date(year, month, 1))
     return periods
+
+
+def _periods_since(since: date, today: Optional[date] = None) -> list[date]:
+    """Primer día de cada mes desde ``since`` hasta el mes actual, del más nuevo al más viejo.
+
+    Antes de 2012 FIDE no publicaba todos los meses: los que faltan se registran como vacíos en el
+    checkpoint (ver :class:`ListNotPublished`) y con ``skip_completed`` no se vuelven a pedir.
+    """
+    today = today or date.today()
+    d = date(today.year, today.month, 1)
+    start = date(since.year, since.month, 1)
+    out: list[date] = []
+    while d >= start:
+        out.append(d)
+        d = date(d.year - 1, 12, 1) if d.month == 1 else date(d.year, d.month - 1, 1)
+    return out
 
 
 def _periods_current_year(today: Optional[date] = None) -> list[date]:
@@ -171,9 +219,13 @@ def _build_filter_key(
 
 def _completed_periods(session: Session, period_scope: str, filter_key: str) -> set[date]:
     stmt = select(HistoryImportCheckpoint.period).where(
-        HistoryImportCheckpoint.period_scope == period_scope,
         HistoryImportCheckpoint.country_filter == filter_key,
     )
+    stmt = stmt.where(HistoryImportCheckpoint.period_scope != "daily_change_sync")
+    if period_scope != "since":
+        stmt = stmt.where(HistoryImportCheckpoint.period_scope == period_scope)
+    # En modo "since" (backfill completo) un periodo ya importado por cualquier corrida cuenta: los
+    # datos son los mismos, solo cambia cómo se pidió.
     return {row[0] for row in session.execute(stmt)}
 
 
@@ -217,6 +269,10 @@ def run_import_history(
     fide_ids: frozenset[int] | None = None,
     explicit_period: str | None = None,
     use_current_files: bool = False,
+    since: date | None = None,
+    no_cache: bool = False,
+    cache_max_age_days: int | None = None,
+    workers: int = 1,
 ) -> dict:
     """
     Importa historial de ratings.
@@ -245,6 +301,12 @@ def run_import_history(
         period_scope, country_codes, periods_skipped (opcional), fide_ids_mode, fide_id_count, filter_key,
         source (indica "current_files" o "archive").
     """
+    if not 1 <= workers <= 3:
+        raise ValueError("workers debe estar entre 1 y 3")
+    if use_current_files and not explicit_period:
+        raise ValueError("use_current_files requiere explicit_period")
+    if explicit_period and since is not None:
+        raise ValueError("explicit_period y since son excluyentes")
     fid = _normalize_fide_ids(fide_ids)
     codes = None if fid else _normalize_country_codes(country_codes)
     include_club = False if fid else include_club_affiliates
@@ -254,12 +316,19 @@ def run_import_history(
     if explicit_period:
         from datetime import date as date_cls
         explicit_period_obj = date_cls.fromisoformat(explicit_period)
+        if explicit_period_obj.day != 1:
+            raise ValueError("explicit_period debe ser el primer día del mes")
         source: str = "current_files" if use_current_files else "archive"
         logger.info(
             "Importación explícita de periodo %s (source=%s)",
             explicit_period,
             source,
         )
+    elif since is not None:
+        periods = _periods_since(since)
+        period_scope = "since"
+        source = "archive"
+        logger.info("Iniciando importación de historial desde %s (%d meses)", since, len(periods))
     elif period_scope == "current_year":
         periods = _periods_current_year()
         source = "archive"
@@ -290,90 +359,111 @@ def run_import_history(
     engine = get_engine()
     init_db(engine)
 
-    total_records = 0
-    total_rows_parsed = 0
-    periods_skipped: list[str] = []
+    settings = get_settings()
+    if not no_cache:
+        clean_history_cache(cache_max_age_days)
+    with get_db_session(engine=engine) as session:
+        affiliated_fideids = load_affiliated_fideids(session) if include_club else frozenset()
+        done = _completed_periods(session, working_scope, filter_key) if skip_completed else set()
+    periods_skipped = [p.isoformat() for p in periods_planned if p in done]
+    working = [p for p in periods_planned if p not in done]
+    filters = {"country_codes": codes, "fide_ids": fid,
+               "affiliated_fideids": affiliated_fideids if include_club else None}
+    gate = Lock()
+    next_start = 0.0
 
-    with get_db_session() as session:
-        affiliated_fideids: frozenset[int] = frozenset()
-        if include_club and not fid:
-            affiliated_fideids = load_affiliated_fideids(session)
-            logger.info("Jugadores afiliados a club detectados: %d", len(affiliated_fideids))
-
-        working = list(periods_planned)
-        if skip_completed:
-            done = _completed_periods(session, working_scope, filter_key)
-            periods_skipped = [p.strftime("%Y-%m-%d") for p in working if p in done]
-            working = [p for p in working if p not in done]
-            if periods_skipped:
-                logger.info(
-                    "Omitiendo %d periodo(s) ya en history_import_checkpoint (%s / %s): %s",
-                    len(periods_skipped),
-                    working_scope,
-                    filter_key or "(sin filtro país)",
-                    ", ".join(periods_skipped),
-                )
-
-        for period in working:
-            period_str = period.strftime("%Y-%m-%d")
-            period_parsed = 0
-            period_upserted = 0
-            try:
-                if use_current_files:
-                    zip_urls = get_current_xml_zip_urls()
-                else:
-                    zip_urls = discover_period_archive_xml_zip_urls(period_str)
+    def import_period(period: date) -> dict:
+        nonlocal next_start
+        with gate:
+            delay = max(0, next_start - time.monotonic())
+            if delay:
+                time.sleep(delay)
+            next_start = time.monotonic() + settings.fide_history_period_pause_sec
+        period_str = period.isoformat()
+        period_parsed = period_upserted = 0
+        cache_dir = Path(settings.export_path) / "cache" / period_str
+        legacy = not use_current_files and is_legacy_period(period_str)
+        try:
+            if use_current_files:
+                zip_urls = get_current_xml_zip_urls()
+            elif legacy:
+                zip_urls = {"standard": legacy_txt_zip_url(period_str)}
+            else:
+                # Un mes completamente cacheado no necesita consultar a_download.php.
+                cached = {}
+                if not no_cache:
+                    for kind, _ in _HISTORY_KIND_ORDER:
+                        path = cache_dir / f"{kind}.zip"
+                        try:
+                            url = json.loads(path.with_suffix(".json").read_text())["url"]
+                            if _valid_cached_zip(path, url):
+                                cached[kind] = url
+                        except (OSError, ValueError, KeyError):
+                            pass
+                zip_urls = cached if len(cached) == 3 else discover_period_archive_xml_zip_urls(period_str)
+            # Cada mes posee una sesión: commit de filas + checkpoint o rollback de ambos.
+            with get_db_session(engine=engine) as session:
                 for kind, row_fn in _HISTORY_KIND_ORDER:
-                    zip_url = zip_urls[kind]
-                    with extracted_xml_from_zip_url(zip_url) as xml_path:
-                        for batch in _batched(parse_players_xml_path(xml_path), BATCH_SIZE):
+                    zip_url = zip_urls.get(kind)
+                    if zip_url is None:
+                        continue
+                    opener = extracted_txt_from_zip_url if legacy else extracted_xml_from_zip_url
+                    parse = parse_legacy_txt_path if legacy else parse_players_xml_path
+                    # Las listas actuales cambian durante el mes: nunca reutilizar su caché histórica.
+                    cache_path = None if no_cache or use_current_files else cache_dir / f"{kind}.zip"
+                    with opener(zip_url, cache_path=cache_path) as xml_path:
+                        for batch in _batched(parse(xml_path, **filters), BATCH_SIZE):
                             period_parsed += len(batch)
-                            total_rows_parsed += len(batch)
-                            if fid:
-                                batch = [p for p in batch if int(p.get("fideid", 0)) in fid]
-                            elif codes or include_club:
-                                batch = [
-                                    p
-                                    for p in batch
-                                    if (
-                                        (codes and (p.get("country") or "").strip().upper() in codes)
-                                        or (
-                                            include_club
-                                            and int(p.get("fideid", 0)) in affiliated_fideids
-                                        )
-                                    )
-                                ]
-                            if not batch:
-                                continue
                             mapped = [row_fn(p) for p in batch]
                             _batch_upsert_history(session, mapped, period)
-                            n = len(mapped)
-                            period_upserted += n
-                            total_records += n
-                    logger.debug("Periodo %s %s: ZIP %s", period_str, kind, zip_url)
-                logger.info(
-                    "Periodo %s: %d filas parseadas, %d upsert (std+rpd+blz)",
-                    period_str,
-                    period_parsed,
-                    period_upserted,
-                )
+                            period_upserted += len(mapped)
                 _upsert_checkpoint(
-                    session,
-                    period=period,
-                    period_scope=working_scope,
-                    filter_key=filter_key,
-                    rows_parsed=period_parsed,
-                    rows_upserted=period_upserted,
+                    session, period=period, period_scope=working_scope, filter_key=filter_key,
+                    rows_parsed=period_parsed, rows_upserted=period_upserted,
                 )
-            except Exception as e:
-                logger.warning("Error en periodo %s: %s", period_str, e)
+            logger.info("Periodo %s confirmado: %d filas, %d upserts", period_str, period_parsed, period_upserted)
+            return {"period": period_str, "rows_parsed": period_parsed, "rows_upserted": period_upserted}
+        except ListNotPublished:
+            try:
+                if not legacy:
+                    raise ValueError("ListNotPublished solo es válido para TXT legado")
+                with get_db_session(engine=engine) as session:
+                    _upsert_checkpoint(
+                        session, period=period, period_scope=working_scope, filter_key=filter_key,
+                        rows_parsed=0, rows_upserted=0,
+                    )
+            except Exception as exc:
+                logger.exception("Error al confirmar periodo no publicado %s", period_str)
+                return {"period": period_str, "error": str(exc)}
+            logger.info("Periodo %s: lista TXT no publicada (404)", period_str)
+            return {"period": period_str, "rows_parsed": 0, "rows_upserted": 0, "not_published": True}
+        except Exception as exc:
+            logger.exception("Error en periodo %s; mes revertido", period_str)
+            return {"period": period_str, "error": str(exc)}
+        finally:
+            # En serie se espera después de terminar el mes; en paralelo el gate
+            # limita también el comienzo de nuevas solicitudes al archivo.
+            with gate:
+                next_start = max(next_start, time.monotonic() + settings.fide_history_period_pause_sec)
 
+    try:
+        if workers == 1:
+            results = [import_period(period) for period in working]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(import_period, working))
+    finally:
+        engine.dispose()
+    imported = [r for r in results if "error" not in r]
+    failed = [r for r in results if "error" in r]
     return {
         "total_periods": len(working),
         "periods_requested": len(periods_planned),
-        "total_records": total_records,
-        "total_rows_parsed": total_rows_parsed,
-        "periods_imported": [p.strftime("%Y-%m-%d") for p in working],
+        "total_records": sum(r["rows_upserted"] for r in imported),
+        "total_rows_parsed": sum(r["rows_parsed"] for r in imported),
+        "periods_imported": [r["period"] for r in imported],
+        "periods_failed": failed,
+        "periods_not_published": [r["period"] for r in imported if r.get("not_published")],
         "periods_skipped": periods_skipped,
         "period_scope": working_scope,
         "country_codes": sorted(codes) if codes else None,
@@ -412,6 +502,9 @@ def _batch_upsert_history_full(session: Session, batch: list[dict], period: date
                 "rating": p.get("rating"),
                 "rapid_rating": p.get("rapid_rating"),
                 "blitz_rating": p.get("blitz_rating"),
+                "games": p.get("games"),
+                "rapid_games": p.get("rapid_games"),
+                "blitz_games": p.get("blitz_games"),
             }
             for p in batch
         ]
@@ -422,6 +515,9 @@ def _batch_upsert_history_full(session: Session, batch: list[dict], period: date
             "rating": stmt.excluded.rating,
             "rapid_rating": stmt.excluded.rapid_rating,
             "blitz_rating": stmt.excluded.blitz_rating,
+            "games": stmt.excluded.games,
+            "rapid_games": stmt.excluded.rapid_games,
+            "blitz_games": stmt.excluded.blitz_games,
         },
     )
     session.execute(stmt)
@@ -448,14 +544,14 @@ def _load_country_fideids(session: Session, country_codes: frozenset[str]) -> se
 
 def _load_last_known_ratings(
     session: Session, fideids: set[int]
-) -> dict[int, tuple[Optional[int], Optional[int], Optional[int]]]:
-    """Último valor conocido (rating, rapid_rating, blitz_rating) por fideid, sin importar el período."""
+) -> dict[int, tuple[Optional[int], ...]]:
+    """Último estado conocido (tres ratings + tres contadores de partidas) por fideid, sin importar el período."""
     if not fideids:
         return {}
     rows = session.execute(
         text(
             """
-            SELECT DISTINCT ON (fideid) fideid, rating, rapid_rating, blitz_rating
+            SELECT DISTINCT ON (fideid) fideid, rating, rapid_rating, blitz_rating, games, rapid_games, blitz_games
             FROM fide.player_rating_history
             WHERE fideid = ANY(:ids)
             ORDER BY fideid, period DESC
@@ -463,7 +559,7 @@ def _load_last_known_ratings(
         ),
         {"ids": list(fideids)},
     )
-    return {int(r[0]): (r[1], r[2], r[3]) for r in rows}
+    return {int(r[0]): tuple(r[1:]) for r in rows}
 
 
 def run_daily_change_sync(
@@ -478,7 +574,7 @@ def run_daily_change_sync(
 
     Descarga los tres ZIP *actuales* de FIDE (standard/rapid/blitz) y compara, jugador por
     jugador, el rating resultante contra el último valor conocido en `player_rating_history`.
-    Solo se escribe una fila nueva (period = hoy, o el que se indique) cuando al menos una
+    Solo se escribe una fila nueva (period = primer día del mes observado) cuando al menos una
     modalidad cambió respecto a lo último guardado —incluida la baja explícita a NULL cuando un
     jugador deja de figurar en una modalidad (inactividad) o en las tres (desaparece de FIDE)—,
     o cuando el jugador es nuevo. A diferencia de `run_import_history`, correr esto todos los
@@ -492,7 +588,7 @@ def run_daily_change_sync(
     Args:
         country_codes / include_club_affiliates / fide_ids: mismo significado que en
             `run_import_history`.
-        period: fecha a usar como `period` de las filas de cambio (por defecto, hoy).
+        period: fecha de observación; `period` se normaliza al primer día de ese mes.
 
     Returns:
         dict con period, rows_parsed, players_evaluated, rows_changed y metadata del filtro.
@@ -501,7 +597,8 @@ def run_daily_change_sync(
     codes = None if fid else _normalize_country_codes(country_codes)
     include_club = False if fid else include_club_affiliates
     filter_key = _build_filter_key(codes, include_club, fid)
-    run_period = period or date.today()
+    observed_on = period or date.today()
+    run_period = observed_on.replace(day=1)
 
     logger.info("Iniciando sincronización diaria (period=%s, filter_key=%s)", run_period, filter_key or "(sin filtro)")
 
@@ -509,9 +606,10 @@ def run_daily_change_sync(
     init_db(engine)
 
     values_by_kind: dict[str, dict[int, int]] = {"standard": {}, "rapid": {}, "blitz": {}}
+    games_by_kind: dict[str, dict[int, int | None]] = {kind: {} for kind, _ in _HISTORY_KIND_ORDER}
     total_rows_parsed = 0
 
-    with get_db_session() as session:
+    with get_db_session(engine=engine) as session:
         affiliated_fideids: frozenset[int] = frozenset()
         if include_club and not fid:
             affiliated_fideids = load_affiliated_fideids(session)
@@ -521,7 +619,10 @@ def run_daily_change_sync(
             zip_url = zip_urls[kind]
             column = _KIND_COLUMN[kind]
             with extracted_xml_from_zip_url(zip_url) as xml_path:
-                for p in parse_players_xml_path(xml_path):
+                for p in parse_players_xml_path(
+                    xml_path, country_codes=codes, fide_ids=fid,
+                    affiliated_fideids=affiliated_fideids if include_club else None,
+                ):
                     total_rows_parsed += 1
                     try:
                         fideid = int(p.get("fideid", 0))
@@ -538,9 +639,11 @@ def run_daily_change_sync(
                         )
                         if not matches:
                             continue
-                    value = row_fn(p).get(column)
+                    mapped = row_fn(p)
+                    value = mapped.get(column)
                     if value is not None:
                         values_by_kind[kind][fideid] = value
+                        games_by_kind[kind][fideid] = mapped.get({"standard": "games", "rapid": "rapid_games", "blitz": "blitz_games"}[kind])
             logger.info("Pasada %s: %d jugadores relevantes con rating vigente", kind, len(values_by_kind[kind]))
 
         seen_today = set(values_by_kind["standard"]) | set(values_by_kind["rapid"]) | set(values_by_kind["blitz"])
@@ -559,11 +662,13 @@ def run_daily_change_sync(
             new_std = values_by_kind["standard"].get(fideid)
             new_rpd = values_by_kind["rapid"].get(fideid)
             new_blz = values_by_kind["blitz"].get(fideid)
-            prev = last_known.get(fideid, (None, None, None))
-            if (new_std, new_rpd, new_blz) == prev:
+            games = tuple(games_by_kind[kind].get(fideid) for kind, _ in _HISTORY_KIND_ORDER)
+            prev = last_known.get(fideid, (None,) * 6)
+            if (new_std, new_rpd, new_blz, *games) == prev:
                 continue
             changed.append(
-                {"fideid": fideid, "rating": new_std, "rapid_rating": new_rpd, "blitz_rating": new_blz}
+                {"fideid": fideid, "rating": new_std, "rapid_rating": new_rpd, "blitz_rating": new_blz,
+                 "games": games[0], "rapid_games": games[1], "blitz_games": games[2]}
             )
 
         rows_upserted = 0
